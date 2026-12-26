@@ -54,12 +54,9 @@ huawei_opts = [
                      'config file.'),
 ]
 
-CONF = cfg.CONF
-CONF.register_opts(huawei_opts)
-
 
 class HuaweiBaseDriver(object):
-    VERSION = "26.2.0"
+    VERSION = "26.3.0"
     SUPPORTS_ACTIVE_ACTIVE = True
 
     def __init__(self, *args, **kwargs):
@@ -515,6 +512,12 @@ class HuaweiBaseDriver(object):
 
         return True, model_update
 
+    def get_manageable_volumes(self, cinder_volumes, marker, limit, offset,
+                               sort_keys, sort_dirs):
+        return huawei_flow.get_manageable_volumes(
+            self.local_cli, self.configuration, cinder_volumes,
+            marker, limit, offset, sort_keys, sort_dirs)
+
     def manage_existing_get_size(self, volume, existing_ref):
         lun_info = huawei_utils.get_external_lun_info(self.local_cli,
                                                       existing_ref)
@@ -878,8 +881,15 @@ class HuaweiBaseDriver(object):
         return False
 
     def revert_to_snapshot(self, context, volume, snapshot):
-        huawei_flow.revert_to_snapshot(snapshot, self.local_cli,
-                                       self.configuration.rollback_speed)
+        metro_info = huawei_utils.get_hypermetro_from_volume(volume,
+                                                             self.local_cli)
+        if metro_info:
+            huawei_flow.revert_to_snapshot_with_hypermetro(
+                snapshot, self.local_cli, self.configuration.rollback_speed,
+                metro_info)
+        else:
+            huawei_flow.revert_to_snapshot(snapshot, self.local_cli,
+                                           self.configuration.rollback_speed)
 
     def _merge_roce_mapping(self, local_mapping, remote_mapping):
         local_mapping['portals'].extend(remote_mapping['portals'])

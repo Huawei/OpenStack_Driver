@@ -122,6 +122,30 @@ class HuaweiAPI(object):
             except Exception as err:
                 raise err
 
+    def delete_remote_share(self, context, host, share_name, share_proto,
+                            vstore_id=None, delete_fs=False):
+        try:
+            call_context = self.client.prepare(server=host, version='1.0')
+        except Exception as err:
+            raise err
+        try:
+            call_context.call(context,
+                              'delete_remote_share',
+                              share_name=share_name,
+                              share_proto=share_proto,
+                              vstore_id=vstore_id,
+                              delete_fs=delete_fs)
+        except Exception:
+            try:
+                call_context.call(context,
+                                  'delete_remote_share',
+                                  share_name=share_name,
+                                  share_proto=share_proto,
+                                  vstore_id=vstore_id,
+                                  delete_fs=delete_fs)
+            except Exception as err:
+                raise err
+
     def deny_access(self, context, params, host):
         try:
             call_context = self.client.prepare(server=host, version='1.0')

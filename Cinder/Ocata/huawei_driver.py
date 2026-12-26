@@ -75,9 +75,6 @@ huawei_opts = [
                      'config file.'),
 ]
 
-CONF = cfg.CONF
-CONF.register_opts(huawei_opts)
-
 snap_attrs = ('id', 'volume_id', 'volume', 'provider_location', 'metadata')
 vol_attrs = (
     'id', 'lun_type', 'provider_location', 'metadata',
@@ -88,7 +85,7 @@ Volume = collections.namedtuple('Volume', vol_attrs)
 
 
 class HuaweiBaseDriver(driver.VolumeDriver):
-    VERSION = "26.2.0"
+    VERSION = "26.3.0"
 
     def __init__(self, *args, **kwargs):
         super(HuaweiBaseDriver, self).__init__(*args, **kwargs)
@@ -2936,7 +2933,51 @@ class HuaweiBaseDriver(driver.VolumeDriver):
             msg = _("Snapshot %s does not exist.") % snapshot.id
             LOG.error(msg)
             raise exception.VolumeBackendAPIException(data=msg)
-        self._rollback_snapshot(snapshot_id)
+
+        metro_info = huawei_utils.get_hypermetro_from_volume(volume,
+                                                             self.client)
+        if metro_info:
+            self._rollback_hypermetro_snapshot(snapshot_id, metro_info)
+        else:
+            self._rollback_snapshot(snapshot_id)
+
+    def _rollback_hypermetro_snapshot(self, snapshot_id, metro_info):
+        """Rollback snapshot for HyperMetro volume.
+
+        Pause pair (or metrogroup) -> rollback primary snapshot -> finally
+        resume pair (or metrogroup) sync.
+        """
+        # 1. Health check (consistent with extend_hypermetro)
+        if metro_info['HEALTHSTATUS'] != constants.HEALTH_NORMAL:
+            msg = _("HyperMetro pair %s is not healthy, abort rollback.") \
+                  % metro_info['ID']
+            LOG.error(msg)
+            raise exception.VolumeBackendAPIException(data=msg)
+
+        # 2. Pause pair (ISINCG branch)
+        metrogroup = None
+        need_sync = False
+        if metro_info.get('ISINCG') == 'true':
+            cg_id = metro_info['CGID']
+            metrogroup = self.client.get_metrogroup_by_id(cg_id)
+            if metrogroup:
+                self.client.stop_metrogroup(metrogroup['ID'])
+        else:
+            # # State-gated stop (stop if RUNNINGSTATUS not in STOP)
+            if metro_info['RUNNINGSTATUS'] != constants.RUNNING_STOP:
+                self.client.stop_hypermetro(metro_info['ID'])
+                need_sync = True
+
+        # 3. try rollback / finally resume
+        try:
+            self._rollback_snapshot(snapshot_id)
+        finally:
+            if metrogroup:
+                self.client.sync_metrogroup(metrogroup['ID'])
+            elif need_sync:
+                self.client.sync_hypermetro(metro_info['ID'])
+            else:
+                LOG.info("Hypermetro pair has not been suspended, don't need to sync")
 
     def _check_pool_valid_for_manage(self, lun_info, external_ref, pool):
         lun_pool = lun_info.get('PARENTNAME')

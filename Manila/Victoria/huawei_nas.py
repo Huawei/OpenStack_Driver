@@ -75,12 +75,11 @@ huawei_opts = [
 ]
 
 CONF = cfg.CONF
-CONF.register_opts(huawei_opts)
 LOG = log.getLogger(__name__)
 
 
 class HuaweiNasDriver(driver.ShareDriver):
-    VERSION = "26.2.0"
+    VERSION = "26.3.0"
 
     def __init__(self, *args, **kwargs):
         super(HuaweiNasDriver, self).__init__((True, False), *args, **kwargs)
@@ -107,6 +106,9 @@ class HuaweiNasDriver(driver.ShareDriver):
         self.smart_cache = smartx.SmartCache(self.helper)
         self.rpc_client = rpcapi.HuaweiAPI()
         self.feature_supports = {}
+        # Shares whose HyperMetro deletion failed after the pair was removed.
+        # They need the remote counterpart cleaned up on the next retry.
+        self._pending_remote_cleanup = set()
 
     def check_for_setup_error(self):
         """Returns an error if prerequisites aren't met."""
@@ -188,6 +190,16 @@ class HuaweiNasDriver(driver.ShareDriver):
                 context, self.remote_backend, self.metro_domain,
                 local_vstore_name, remote_vstore_name,
                 self.vstore_pair_id)
+
+    @staticmethod
+    def _is_rpc_method_unsupported(err):
+        exc_type = getattr(err, 'exc_type', '') or ''
+        if exc_type in ('NoSuchMethod', 'EndpointNotFound'):
+            return True
+        err_msg = str(err)
+        return ('NoSuchMethod' in err_msg or
+                'EndpointNotFound' in err_msg or
+                'not implemented' in err_msg.lower())
 
     @staticmethod
     def _check_lun_type(opts):
@@ -391,7 +403,8 @@ class HuaweiNasDriver(driver.ShareDriver):
             return replica_id
         return None
 
-    def _delete_metro_filesystem(self, context, fs_id, fs_info):
+    def _delete_metro_filesystem(self, context, fs_id, fs_info,
+                                 share_name=None, share_proto=None):
         metro_id = self._get_metro_id_from_fs_info(fs_info)
         if not metro_id:
             return
@@ -401,42 +414,24 @@ class HuaweiNasDriver(driver.ShareDriver):
             return
         remote_fs_id = self._get_remote_fs_id(fs_id, metro_info)
 
-        try:
-            self.metro_mgr.delete_metro_pair(metro_id=metro_id)
-        except Exception as err:
-            msg = (_("Failed to delete HyperMetro filesystem pair %(metro_id)s. Reason: %(err)s") %
-                   {"metro_id": metro_id, "err": err})
-            LOG.error(msg)
-            raise exception.InvalidInput(reason=msg)
+        self._delete_metro_pair(metro_id)
 
         vstore_info = self.helper.get_hypermetro_vstore_by_pair_id(
-            self.vstore_pair_id)
-        try:
-            remote_vstore_id = vstore_info.get('REMOTEVSTOREID')
-            if remote_vstore_id:
-                params = {constants.ID: remote_fs_id, 'vstoreId': remote_vstore_id}
-            else:
-                params = {constants.ID: remote_fs_id}
-            self.rpc_client.delete_remote_filesystem(
-                context, self.remote_backend, params)
-        except Exception as err:
-            msg = (_("Failed to delete remote filesystem %(fs_id)s. Reason: %(err)s") %
-                   {"fs_id": fs_id, "err": err})
-            LOG.error(msg)
-            raise exception.InvalidInput(reason=msg)
+            self.vstore_pair_id) or {}
+        remote_vstore_id = vstore_info.get('REMOTEVSTOREID')
 
-        try:
-            local_vstore_id = vstore_info.get('LOCALVSTOREID')
-            if local_vstore_id:
-                params = {constants.ID: fs_id, 'vstoreId': local_vstore_id}
-            else:
-                params = {constants.ID: fs_id}
-            self.helper.delete_filesystem(params)
-        except Exception as err:
-            msg = (_("Failed to delete local filesystem %(fs_id)s. Reason: %(err)s") %
-                   {"fs_id": fs_id, "err": err})
-            LOG.error(msg)
-            raise exception.InvalidInput(reason=msg)
+        # The remote NAS share is not always removed as the HyperMetro pair is
+        # deleted, for example when the HyperMetro domain is split. Delete it
+        # explicitly before deleting the remote filesystem, otherwise the
+        # filesystem deletion is refused because its NAS share still exists.
+        if share_name:
+            self._delete_remote_metro_share(
+                context, share_name, share_proto, remote_vstore_id)
+
+        self._delete_remote_metro_filesystem(
+            context, remote_fs_id, remote_vstore_id)
+        self._delete_local_metro_filesystem(
+            fs_id, vstore_info.get('LOCALVSTOREID'))
 
     def _get_fs_info_by_id(self, fs_id, raise_exception=True):
         fs_info = self.helper.get_fs_info_by_id(fs_id)
@@ -450,7 +445,8 @@ class HuaweiNasDriver(driver.ShareDriver):
                 return None
         return fs_info
 
-    def _delete_filesystem(self, fs_id, context=None, metro=True):
+    def _delete_filesystem(self, fs_id, context=None, metro=True,
+                           share_name=None, share_proto=None):
         fs_info = self._get_fs_info_by_id(fs_id, raise_exception=False)
         if not fs_info:
             return
@@ -463,7 +459,8 @@ class HuaweiNasDriver(driver.ShareDriver):
             self.smart_cache.remove(fs_id, fs_info['SMARTCACHEPARTITIONID'])
 
         if json.loads(fs_info.get('HYPERMETROPAIRIDS')) and metro:
-            self._delete_metro_filesystem(context, fs_id, fs_info)
+            self._delete_metro_filesystem(context, fs_id, fs_info,
+                                          share_name, share_proto)
             return
 
         params = {"ID": fs_id}
@@ -552,11 +549,21 @@ class HuaweiNasDriver(driver.ShareDriver):
             share_name, share_proto, vstore_id)
         if share_info:
             self.helper.delete_share(share_info['ID'], share_proto, vstore_id)
-        self._delete_filesystem(fs_info['ID'], context)
+        self._delete_filesystem(fs_info['ID'], context,
+                                share_name=share_name,
+                                share_proto=share_proto)
 
     def delete_share(self, context, share, share_server=None):
         share_name = share['name']
         share_proto = share['share_proto']
+
+        # A previous HyperMetro deletion may have removed the pair but failed
+        # to clean the remote counterpart. Clean it up before deleting the
+        # local resources so a further retry is still possible on failure.
+        if share_name in self._pending_remote_cleanup:
+            self._delete_remote_leftover(context, share_name, share_proto)
+            self._pending_remote_cleanup.discard(share_name)
+
         fs_info = self.helper.get_fs_info_by_name(share_name)
         if not fs_info:
             LOG.warning('FS %s to delete not exist.', share_name)
@@ -565,11 +572,16 @@ class HuaweiNasDriver(driver.ShareDriver):
         if json.loads(fs_info.get('HYPERMETROPAIRIDS')):
             self.rpc_client.get_remote_fs_info(
                 context, share_name, self.remote_backend)
-            if self._check_is_active_client():
-                self.rpc_delete_share(context, share_name, share_proto)
-            else:
-                self.rpc_client.delete_share(
-                    context, share_name, share_proto, self.remote_backend)
+            try:
+                if self._check_is_active_client():
+                    self.rpc_delete_share(context, share_name, share_proto)
+                else:
+                    self.rpc_client.delete_share(
+                        context, share_name, share_proto, self.remote_backend)
+            except Exception:
+                self._pending_remote_cleanup.add(share_name)
+                raise
+            self._pending_remote_cleanup.discard(share_name)
         else:
             self.rpc_delete_share(context, share_name, share_proto)
 
@@ -2205,6 +2217,23 @@ class HuaweiNasDriver(driver.ShareDriver):
     def _set_snapshot_status(snapshot, status, replica_snapshots_info):
         replica_snapshots_info.append({"id": snapshot["id"], "status": status})
 
+    def rpc_delete_remote_share(self, context, share_name, share_proto,
+                                vstore_id=None, delete_fs=False):
+        share_info = self.helper.get_share_by_name(
+            share_name, share_proto, vstore_id)
+        if share_info:
+            self.helper.delete_share(share_info['ID'], share_proto, vstore_id)
+        if not delete_fs:
+            return
+        fs_info = self.helper.get_fs_info_by_name(share_name)
+        if not fs_info:
+            return
+        if vstore_id:
+            params = {constants.ID: fs_info['ID'], 'vstoreId': vstore_id}
+        else:
+            params = {constants.ID: fs_info['ID']}
+        self.helper.delete_filesystem(params)
+
     def delete_replicated_snapshot(self, context, replica_list,
                                    replica_snapshots, share_server=None):
         """Delete a snapshot by deleting its instances across the replicas."""
@@ -2271,3 +2300,74 @@ class HuaweiNasDriver(driver.ShareDriver):
         except Exception as err:
             LOG.warning('Failed to sync replica %(pair_id)s. Reason is %(err)s',
                         {"pair_id": replica_pair_id, "err": err})
+
+    def _delete_metro_pair(self, metro_id):
+        try:
+            self.metro_mgr.delete_metro_pair(metro_id=metro_id)
+        except Exception as err:
+            msg = (_("Failed to delete HyperMetro filesystem pair %(metro_id)s. Reason: %(err)s") %
+                   {"metro_id": metro_id, "err": err})
+            LOG.error(msg)
+            raise exception.InvalidInput(reason=msg)
+
+    def _delete_remote_metro_share(self, context, share_name, share_proto,
+                                   remote_vstore_id, delete_fs=False):
+        try:
+            self.rpc_client.delete_remote_share(
+                context, self.remote_backend, share_name, share_proto,
+                remote_vstore_id, delete_fs=delete_fs)
+        except Exception as err:
+            if self._is_rpc_method_unsupported(err):
+                LOG.warning(
+                    'Remote backend does not support deleting share '
+                    'explicitly, skip it and rely on HyperMetro '
+                    'synchronization. share: %s, reason: %s',
+                    share_name, err)
+                return
+            msg = (_("Failed to delete remote share %(share)s. Reason: %(err)s") %
+                   {"share": share_name, "err": err})
+            LOG.error(msg)
+            raise exception.InvalidInput(reason=msg)
+
+    def _delete_remote_metro_filesystem(self, context, remote_fs_id,
+                                        remote_vstore_id):
+        try:
+            if remote_vstore_id:
+                params = {constants.ID: remote_fs_id,
+                          'vstoreId': remote_vstore_id}
+            else:
+                params = {constants.ID: remote_fs_id}
+            self.rpc_client.delete_remote_filesystem(
+                context, self.remote_backend, params)
+        except Exception as err:
+            msg = (_("Failed to delete remote filesystem %(fs_id)s. Reason: %(err)s") %
+                   {"fs_id": remote_fs_id, "err": err})
+            LOG.error(msg)
+            raise exception.InvalidInput(reason=msg)
+
+    def _delete_local_metro_filesystem(self, fs_id, local_vstore_id):
+        try:
+            if local_vstore_id:
+                params = {constants.ID: fs_id, 'vstoreId': local_vstore_id}
+            else:
+                params = {constants.ID: fs_id}
+            self.helper.delete_filesystem(params)
+        except Exception as err:
+            msg = (_("Failed to delete local filesystem %(fs_id)s. Reason: %(err)s") %
+                   {"fs_id": fs_id, "err": err})
+            LOG.error(msg)
+            raise exception.InvalidInput(reason=msg)
+
+    def _get_remote_vstore_id(self):
+        if not self.vstore_pair_id:
+            return None
+        vstore_info = self.helper.get_hypermetro_vstore_by_pair_id(
+            self.vstore_pair_id) or {}
+        return vstore_info.get('REMOTEVSTOREID')
+
+    def _delete_remote_leftover(self, context, share_name, share_proto):
+        if not self.remote_backend:
+            return
+        self._delete_remote_metro_share(
+            context, share_name, share_proto, self._get_remote_vstore_id(),
+            delete_fs=True)

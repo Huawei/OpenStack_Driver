@@ -976,6 +976,59 @@ class WaitSnapshotRollbackDoneTask(task.Task):
                                         constants.DEFAULT_WAIT_TIMEOUT)
 
 
+class PauseHyperMetroPairTask(task.Task):
+    default_provides = "need_sync"
+
+    def __init__(self, client, *args, **kwargs):
+        super(PauseHyperMetroPairTask, self).__init__(*args, **kwargs)
+        self.client = client
+
+    def execute(self, metro_info):
+        # Health check (consistent with extend_hypermetro)
+        if metro_info['HEALTHSTATUS'] != constants.METRO_HEALTH_NORMAL:
+            msg = _("HyperMetro pair %s is not healthy, abort rollback.") \
+                  % metro_info['ID']
+            LOG.error(msg)
+            raise exception.VolumeBackendAPIException(data=msg)
+
+        # ISINCG branch (metrogroup)
+        need_sync = False
+        if metro_info.get('ISINCG') == 'true':
+            cg_id = metro_info['CGID']
+            metrogroup = huawei_utils.get_hypermetro_group(self.client, cg_id)
+            if metrogroup:
+                self.client.stop_metrogroup(metrogroup['ID'])
+        else:
+            # State-gated stop (stop if RUNNINGSTATUS not in STOP)
+            if metro_info['RUNNINGSTATUS'] != constants.METRO_RUNNING_STOP:
+                self.client.stop_hypermetro(metro_info['ID'])
+                need_sync = True
+            # RUNNINGSTATUS == 41 (already stopped): no-op
+        return need_sync
+
+    def revert(self, *args, **kwargs):
+        # no-op: pair is paused, will be resumed by ResumeHyperMetroPairTask
+        pass
+
+
+class ResumeHyperMetroPairTask(task.Task):
+    def __init__(self, client, *args, **kwargs):
+        super(ResumeHyperMetroPairTask, self).__init__(*args, **kwargs)
+        self.client = client
+
+    def execute(self, metro_info, need_sync):
+        # Always execute (finally semantics)
+        if metro_info.get('ISINCG') == 'true':
+            cg_id = metro_info['CGID']
+            metrogroup = huawei_utils.get_hypermetro_group(self.client, cg_id)
+            if metrogroup:
+                self.client.sync_metrogroup(metrogroup['ID'])
+        elif need_sync:
+            self.client.sync_hypermetro(metro_info['ID'])
+        else:
+            LOG.info("Hypermetro pair has not been suspended, don't need to sync")
+
+
 class ExtendVolumeTask(task.Task):
     default_provides = 'lun_info'
 
@@ -1102,6 +1155,246 @@ class UpdatePartitionTask(task.Task):
             self.smartpartition.remove(partition_id, lun_info[constants.ID_UPPER])
 
 
+def _get_lun_rss(lun_info):
+    rss = lun_info.get('HASRSSOBJECT')
+    if not rss:
+        return {}
+    if isinstance(rss, dict):
+        return rss
+    try:
+        value = json.loads(rss)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _check_lun_rss_invalid(lun_info, opts=None, volume=None):
+    rss = lun_info.get('HASRSSOBJECT')
+    if not rss:
+        return False
+    if isinstance(rss, dict):
+        return False
+    try:
+        value = json.loads(rss)
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(value, dict)
+
+
+def _check_lun_abnormal(lun_info, opts=None, volume=None):
+    return lun_info['HEALTHSTATUS'] != constants.STATUS_HEALTH
+
+
+def _check_pool_inconsistency(lun_info, opts=None, volume=None):
+    pool = volume_utils.extract_host(volume.host, 'pool')
+    return pool != lun_info['PARENTNAME']
+
+
+def _check_lun_in_use(lun_info, opts=None, volume=None):
+    return (lun_info.get('ISADD2LUNGROUP') == 'true' or
+            lun_info.get('EXPOSEDTOINITIATOR') == 'true')
+
+
+def _check_lun_in_hypermetro(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('HyperMetro') == 'TRUE'
+
+
+def _check_lun_in_replication(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('RemoteReplication') == 'TRUE'
+
+
+def _check_lun_in_splitmirror(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('SplitMirror') == 'TRUE'
+
+
+def _check_lun_in_hypermirror(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('LUNMirror') == 'TRUE'
+
+
+def _check_lun_in_luncopy(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('LunCopy') == 'TRUE'
+
+
+def _check_lun_in_migration(lun_info, opts=None, volume=None):
+    return _get_lun_rss(lun_info).get('LunMigration') == 'TRUE'
+
+
+def _check_lun_not_common(lun_info, opts=None, volume=None):
+    return (lun_info.get('MIRRORTYPE') != '0' or
+            lun_info.get('SUBTYPE') != '0')
+
+
+def _check_lun_consistency(lun_info, opts=None, volume=None):
+    opts = opts or {}
+    return ('LUNType' in opts and
+            opts['LUNType'] != lun_info['ALLOCTYPE'])
+
+
+def _check_lun_dedup_consistency(lun_info, opts=None, volume=None):
+    opts = opts or {}
+    dedup_flag = False
+    if opts.get('dedup') is not None:
+        dedup_enabled = lun_info['ENABLESMARTDEDUP'] == 'true'
+        if opts['dedup'] != dedup_enabled:
+            dedup_flag = True
+    return dedup_flag
+
+
+def _check_lun_compresison_consistency(lun_info, opts=None, volume=None):
+    opts = opts or {}
+    compression_flag = False
+    if opts.get('compression') is not None:
+        compression_enabled = lun_info['ENABLECOMPRESSION'] == 'true'
+        if opts['compression'] != compression_enabled:
+            compression_flag = True
+    return compression_flag
+
+
+TARGET_DEPENDENT_CHECKS = frozenset((
+    '_check_pool_inconsistency',
+    '_check_lun_consistency',
+    '_check_lun_dedup_consistency',
+    '_check_lun_compresison_consistency',
+))
+
+LUN_PRE_CHECKS = (
+    ('_check_lun_abnormal', _check_lun_abnormal),
+    ('_check_lun_compresison_consistency', _check_lun_compresison_consistency),
+    ('_check_lun_consistency', _check_lun_consistency),
+    ('_check_lun_dedup_consistency', _check_lun_dedup_consistency),
+    ('_check_lun_rss_invalid', _check_lun_rss_invalid),
+    ('_check_lun_in_hypermetro', _check_lun_in_hypermetro),
+    ('_check_lun_in_hypermirror', _check_lun_in_hypermirror),
+    ('_check_lun_in_luncopy', _check_lun_in_luncopy),
+    ('_check_lun_in_migration', _check_lun_in_migration),
+    ('_check_lun_in_replication', _check_lun_in_replication),
+    ('_check_lun_in_splitmirror', _check_lun_in_splitmirror),
+    ('_check_lun_in_use', _check_lun_in_use),
+    ('_check_lun_not_common', _check_lun_not_common),
+    ('_check_pool_inconsistency', _check_pool_inconsistency),
+)
+
+
+def get_lun_pre_check_failure(lun_info, opts=None, volume=None,
+                              skip_target_checks=False):
+    for name, func in LUN_PRE_CHECKS:
+        if skip_target_checks and name in TARGET_DEPENDENT_CHECKS:
+            continue
+        if func(lun_info, opts, volume):
+            return name
+    return None
+
+
+def _get_lun_unsafe_reason(lun_info):
+    failed = get_lun_pre_check_failure(
+        lun_info, skip_target_checks=True)
+    if failed:
+        return _("Volume managing pre check %s failed.") % failed
+
+    try:
+        capacity = int(lun_info.get('CAPACITY', 0))
+    except (TypeError, ValueError):
+        capacity = 0
+    if capacity <= 0 or capacity % constants.CAPACITY_UNIT != 0:
+        return _('LUN size must be a multiple of 1 GiB.')
+    return None
+
+
+def _get_lun_size_gib(lun_info):
+    try:
+        return int(lun_info.get('CAPACITY', 0)) // constants.CAPACITY_UNIT
+    except (TypeError, ValueError):
+        return 0
+
+
+def _build_managed_volume_map(cinder_volumes):
+    managed = {}
+    for volume in cinder_volumes:
+        managed[huawei_utils.encode_name(volume.id)] = volume.id
+        managed[huawei_utils.old_encode_name(volume.id)] = volume.id
+
+        name_id = getattr(volume, 'name_id', None)
+        if name_id:
+            managed[huawei_utils.encode_name(name_id)] = volume.id
+            managed[huawei_utils.old_encode_name(name_id)] = volume.id
+
+        metadata = huawei_utils.get_volume_private_data(volume)
+        lun_id = metadata.get('huawei_lun_id')
+        if lun_id:
+            managed[lun_id] = volume.id
+        lun_wwn = metadata.get('huawei_lun_wwn')
+        if lun_wwn:
+            managed[lun_wwn] = volume.id
+    return managed
+
+
+def _build_manageable_entry(lun_info, managed_volumes):
+    cinder_id = managed_volumes.get(lun_info.get('NAME'))
+    if not cinder_id:
+        cinder_id = managed_volumes.get(lun_info.get('ID'))
+    if not cinder_id:
+        cinder_id = managed_volumes.get(lun_info.get('WWN'))
+    if cinder_id:
+        reason = _('LUN is already managed by Cinder.')
+    else:
+        reason = _get_lun_unsafe_reason(lun_info)
+
+    return {
+        'reference': {'source-name': lun_info['NAME']},
+        'size': _get_lun_size_gib(lun_info),
+        'safe_to_manage': not reason,
+        'reason_not_safe': reason or '',
+        'cinder_id': cinder_id,
+        'extra_info': {
+            'lun_id': lun_info.get('ID'),
+            'lun_wwn': lun_info.get('WWN'),
+            'pool_name': lun_info.get('PARENTNAME'),
+        },
+    }
+
+
+def get_manageable_volumes(client, configuration, cinder_volumes, marker,
+                           limit, offset, sort_keys, sort_dirs):
+    pool_ids = []
+    for pool_name in configuration.storage_pools:
+        pool_id = client.get_pool_id(pool_name)
+        if not pool_id:
+            msg = _('Storage pool %s not found.') % pool_name
+            LOG.error(msg)
+            raise exception.VolumeBackendAPIException(data=msg)
+        pool_ids.append(pool_id)
+
+    page_size = getattr(configuration, 'lun_query_page_size',
+                        constants.DEFAULT_LUN_QUERY_PAGE_SIZE)
+    pool_counts = []
+    total_count = 0
+    for pool_id in pool_ids:
+        count = client.get_lun_count_by_pool(pool_id)
+        pool_counts.append((pool_id, count))
+        total_count += count
+
+    warn_count = getattr(
+        configuration, 'manageable_volume_warn_count',
+        constants.DEFAULT_MANAGEABLE_VOLUME_WARN_COUNT)
+    if warn_count > 0 and total_count > warn_count:
+        LOG.warning(
+            'Total LUN count %(count)s exceeds %(threshold)s; '
+            'manageable volume listing is in limited support mode.',
+            {'count': total_count, 'threshold': warn_count})
+
+    managed_volumes = _build_managed_volume_map(cinder_volumes)
+    entries = []
+    for pool_id, count in pool_counts:
+        for start in range(0, count, page_size):
+            luns = client.get_luns_by_pool(pool_id, start, start + page_size)
+            for lun_info in luns:
+                entries.append(
+                    _build_manageable_entry(lun_info, managed_volumes))
+
+    return volume_utils.paginate_entries_list(
+        entries, marker, limit, offset, sort_keys, sort_dirs)
+
+
 class ManageVolumePreCheckTask(task.Task):
     default_provides = ('lun_info', 'lun_id')
 
@@ -1124,89 +1417,16 @@ class ManageVolumePreCheckTask(task.Task):
 
         return lun_info
 
-    def _check_lun_abnormal(self, lun_info, *args):
-        return lun_info['HEALTHSTATUS'] != constants.STATUS_HEALTH
-
-    def _check_pool_inconsistency(self, lun_info, *args):
-        pool = volume_utils.extract_host(self.volume.host, 'pool')
-        return pool != lun_info['PARENTNAME']
-
-    def _check_lun_in_use(self, lun_info, *args):
-        return (lun_info.get('ISADD2LUNGROUP') == 'true' or
-                lun_info.get('EXPOSEDTOINITIATOR') == 'true')
-
-    def _check_lun_in_hypermetro(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('HyperMetro') == 'TRUE'
-
-    def _check_lun_in_replication(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('RemoteReplication') == 'TRUE'
-
-    def _check_lun_in_splitmirror(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('SplitMirror') == 'TRUE'
-
-    def _check_lun_in_hypermirror(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('LUNMirror') == 'TRUE'
-
-    def _check_lun_in_luncopy(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('LunCopy') == 'TRUE'
-
-    def _check_lun_in_migration(self, lun_info, *args):
-        rss = {}
-        if 'HASRSSOBJECT' in lun_info:
-            rss = json.loads(lun_info['HASRSSOBJECT'])
-        return rss.get('LunMigration') == 'TRUE'
-
-    def _check_lun_not_common(self, lun_info, *args):
-        return (lun_info.get('MIRRORTYPE') != '0' or
-                lun_info.get('SUBTYPE') != '0')
-
-    def _check_lun_consistency(self, lun_info, opts):
-        return ('LUNType' in opts and
-                opts['LUNType'] != lun_info['ALLOCTYPE'])
-
-    def _check_lun_dedup_consistency(self, lun_info, opts):
-        dedup_flag = False
-        if opts.get('dedup') is not None:
-            dedup_enabled = lun_info['ENABLESMARTDEDUP'] == 'true'
-            if opts['dedup'] != dedup_enabled:
-                dedup_flag = True
-        return dedup_flag
-
-    def _check_lun_compresison_consistency(self, lun_info, opts):
-        compression_flag = False
-        if opts.get('compression') is not None:
-            compression_enabled = lun_info['ENABLECOMPRESSION'] == 'true'
-            if opts['compression'] != compression_enabled:
-                compression_flag = True
-        return compression_flag
-
     def execute(self, opts):
         lun_info = self._get_external_lun()
 
-        for i in dir(self):
-            if callable(getattr(self, i)) and i.startswith('_check_'):
-                func = getattr(self, i)
-                if func(lun_info, opts):
-                    msg = _("Volume managing pre check %s failed."
-                            ) % func.__name__
-                    LOG.error(msg)
-                    raise exception.ManageExistingInvalidReference(
-                        existing_ref=self.existing_ref, reason=msg)
+        failed_step = get_lun_pre_check_failure(
+            lun_info, opts, self.volume)
+        if failed_step:
+            msg = _("Volume managing pre check %s failed.") % failed_step
+            LOG.error(msg)
+            raise exception.ManageExistingInvalidReference(
+                existing_ref=self.existing_ref, reason=msg)
 
         return lun_info, lun_info['ID']
 
@@ -3206,6 +3426,22 @@ def revert_to_snapshot(snapshot, local_cli, rollback_speed):
         CheckSnapshotExistTask(local_cli),
         RevertToSnapshotTask(local_cli, rollback_speed),
         WaitSnapshotRollbackDoneTask(local_cli),
+    )
+
+    engine = taskflow.engines.load(work_flow, store=store_spec)
+    engine.run()
+
+
+def revert_to_snapshot_with_hypermetro(snapshot, local_cli, rollback_speed,
+                                       metro_info):
+    store_spec = {'snapshot': snapshot, 'metro_info': metro_info}
+    work_flow = linear_flow.Flow('revert_to_snapshot_with_hypermetro')
+    work_flow.add(
+        CheckSnapshotExistTask(local_cli),
+        PauseHyperMetroPairTask(local_cli),
+        RevertToSnapshotTask(local_cli, rollback_speed),
+        WaitSnapshotRollbackDoneTask(local_cli),
+        ResumeHyperMetroPairTask(local_cli),
     )
 
     engine = taskflow.engines.load(work_flow, store=store_spec)
