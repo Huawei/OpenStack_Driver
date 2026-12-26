@@ -81,6 +81,8 @@ class HuaweiConf(object):
             self._lun_write_type,
             self._lun_prefetch,
             self._storage_pools,
+            self._lun_query_page_size,
+            self._manageable_volume_warn_count,
             self._force_delete_volume,
             self._lun_copy_speed,
             self._lun_copy_mode,
@@ -650,6 +652,48 @@ class HuaweiConf(object):
                     "integer and must be greater than zero")
             LOG.error(msg)
             raise exception.InvalidInput(reason=msg)
+
+    def _parse_int_config(self, xml_root, xpath, attr_name, default,
+                          min_value=None, max_value=None, value_desc=None):
+        text = xml_root.findtext(xpath)
+        if text:
+            text = text.strip()
+
+        if not text:
+            value = default
+        else:
+            try:
+                value = int(text)
+            except ValueError:
+                value = None
+
+            valid = (value is not None and
+                     (min_value is None or value >= min_value) and
+                     (max_value is None or value <= max_value))
+            if not valid:
+                name = xpath.rsplit('/', 1)[-1]
+                msg = _("%(name)s configured error. The value must be "
+                        "%(desc)s.") % {'name': name, 'desc': value_desc}
+                LOG.error(msg)
+                raise exception.InvalidInput(reason=msg)
+
+        setattr(self.conf, attr_name, value)
+
+    def _lun_query_page_size(self, xml_root):
+        self._parse_int_config(
+            xml_root, 'Storage/LunQueryPageSize', 'lun_query_page_size',
+            constants.DEFAULT_LUN_QUERY_PAGE_SIZE,
+            min_value=1, max_value=constants.MAX_LUN_QUERY_PAGE_SIZE,
+            value_desc=_('an integer between 1 and %(max)s') % {
+                'max': constants.MAX_LUN_QUERY_PAGE_SIZE})
+
+    def _manageable_volume_warn_count(self, xml_root):
+        self._parse_int_config(
+            xml_root, 'Storage/ManageableVolumeWarnCount',
+            'manageable_volume_warn_count',
+            constants.DEFAULT_MANAGEABLE_VOLUME_WARN_COUNT,
+            min_value=0,
+            value_desc=_('0 (disable warning) or a positive integer'))
 
     def _initiator_info(self, nodes):
         initiators = {}

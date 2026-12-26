@@ -151,6 +151,21 @@ class Lun(CommonObject):
             return
         _assert_result(result, 'Delete lun %s error.', lun_id)
 
+    def get_lun_count_by_pool(self, pool_id):
+        result = self.get('/count?filter=PARENTID::%(pool_id)s',
+                          pool_id=pool_id)
+        _assert_result(result, 'Get lun count of pool %s error.', pool_id)
+        return int(result['data']['COUNT'])
+
+    def get_luns_by_pool(self, pool_id, start, end):
+        if end <= start:
+            return []
+        result = self.get(
+            '?filter=PARENTID::%(pool_id)s&range=[%(start)d-%(end)d]',
+            pool_id=pool_id, start=start, end=end, log_filter=True)
+        _assert_result(result, 'Get luns of pool %s error.', pool_id)
+        return result.get('data', [])
+
     def get_lun_info_by_name(self, name):
         result = self.get('?filter=NAME::%(name)s&range=[0-100]', name=name)
         _assert_result(result, 'Get lun info by name %s error.', name)

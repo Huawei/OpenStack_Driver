@@ -74,6 +74,11 @@ class HuaweiManager(object):
     def delete_share(self, context, share_name, share_proto):
         self.driver.rpc_delete_share(context, share_name, share_proto)
 
+    def delete_remote_share(self, context, share_name, share_proto,
+                            vstore_id=None, delete_fs=False):
+        self.driver.rpc_delete_remote_share(context, share_name, share_proto,
+                                            vstore_id, delete_fs)
+
     def deny_access(self, context, params):
         self.driver.rpc_deny_access(context, params)
 

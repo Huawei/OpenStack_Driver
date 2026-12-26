@@ -178,6 +178,31 @@ def get_lun_metadata(volume):
             }
 
 
+def get_hypermetro_from_volume(volume, client):
+    """Identify whether a volume is a HyperMetro volume and return pair info.
+
+    Returns:
+        dict: pair info (contains ID/ISINCG/CGID/HEALTHSTATUS/RUNNINGSTATUS)
+              if the volume is a HyperMetro volume.
+        None: if the volume is not a HyperMetro volume or the pair has been
+              deleted.
+    """
+    metadata = get_lun_metadata(volume)
+    if not metadata or not metadata.get('hypermetro'):
+        return None
+
+    try:
+        pair = client.get_hypermetro_by_lun_name(encode_name(volume.id))
+    except Exception:
+        LOG.exception("Get hypermetro pair by volume %s failed", volume.id)
+        return None
+
+    if not pair:
+        return None
+
+    return pair
+
+
 def get_snapshot_metadata(snapshot):
     if not snapshot.provider_location:
         return {}

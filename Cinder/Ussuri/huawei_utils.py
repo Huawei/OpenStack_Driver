@@ -625,6 +625,24 @@ def get_hypermetro(client, volume):
     return hypermetro
 
 
+def get_hypermetro_from_volume(volume, client):
+    private_data = get_volume_private_data(volume)
+    if not private_data.get(constants.HYPERMETRO):
+        return None
+
+    try:
+        pair = client.get_hypermetro_by_lun_name(encode_name(volume.id))
+    except Exception:
+        LOG.exception("Get hypermetro pair by volume %s failed",
+                      volume.id)
+        return None
+
+    if not pair:
+        return None
+
+    return pair
+
+
 def get_config_info_by_ini_name(ini_info, initiator):
     """
     get config ini_info by initiator name
