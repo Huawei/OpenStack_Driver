@@ -100,7 +100,7 @@ class SmartQos(object):
         try:
             self.helper.activate_deactivate_qos(qos_id, True)
         except exception.ShareBackendException:
-            self.remove(qos_id, fs_id)
+            self.remove(fs_id, qos_id)
             raise
 
         return qos_id
@@ -126,10 +126,10 @@ class SmartQos(object):
         else:
             self.helper.update_qos_fs(qos_id, fs_list)
 
-    def update(self, fs_id, new_qos, qos_id):
+    def update(self, fs_id, new_qos, qos_id, vstore_id=None):
         qos_info = self.helper.get_qos_info(qos_id)
         if self._check_qos_consistency(qos_info, new_qos):
             return
 
         self.remove(fs_id, qos_id, qos_info)
-        self.qos_id = self.add(new_qos, fs_id)
+        self.qos_id = self.add(new_qos, fs_id, vstore_id)

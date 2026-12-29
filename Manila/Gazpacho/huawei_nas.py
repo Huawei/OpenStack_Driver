@@ -1504,12 +1504,14 @@ class HuaweiNasDriver(driver.ShareDriver):
 
     def _change_smart_qos(self, fs_info, fs_id, new_opts):
         qos_key = 'qos'
+        vstore_id = fs_info.get('vstoreId')
         if new_opts[qos_key]:
             if fs_info[constants.QOS_IOCLASSID_KEY]:
                 self.smart_qos.update(fs_id, new_opts[qos_key],
-                                      fs_info[constants.QOS_IOCLASSID_KEY])
+                                      fs_info[constants.QOS_IOCLASSID_KEY],
+                                      vstore_id)
             else:
-                self.smart_qos.add(new_opts[qos_key], fs_id)
+                self.smart_qos.add(new_opts[qos_key], fs_id, vstore_id)
         elif fs_info[constants.QOS_IOCLASSID_KEY]:
             self.smart_qos.remove(fs_id, fs_info[constants.QOS_IOCLASSID_KEY])
 
